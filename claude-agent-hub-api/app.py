@@ -725,13 +725,23 @@ def run_agent(agent_id: str, conversation_id: str, message: str, channel: str = 
                 generated += [f for f in collect_file_ids(b) if f not in generated]
             tool_calls = [b for b in blocks if b.type == 'tool_use']
             used = [getattr(b, 'name', b.type) for b in blocks if b.type in ('tool_use', 'server_tool_use')]
-            print(f"agent {agent_id}: tokens {usage_note(result.usage)}", flush=True)
+            print(f"agent {agent_id}: stop={result.stop_reason} tokens {usage_note(result.usage)}", flush=True)
             if used:
                 tools_used += used
                 print(f"agent {agent_id}: tools {used}", flush=True)
             if not tool_calls and result.stop_reason != 'pause_turn':
                 break
-            messages.append({'role': 'assistant', 'content': [b.model_dump(exclude_none=True) for b in blocks]})
+            content = [b.model_dump(exclude_none=True) for b in blocks]
+            if tool_calls:
+                # A user turn (our tool results) is about to follow, so any server tool still waiting for its
+                # result (e.g. bash_code_execution cut off by pause_turn or max_tokens) must go, or the API
+                # rejects the request with "tool use ... without a corresponding ..._tool_result block".
+                done = {c.get('tool_use_id') for c in content if c.get('type', '').endswith('_tool_result')}
+                orphans = [c.get('name') for c in content if c.get('type') == 'server_tool_use' and c.get('id') not in done]
+                if orphans:
+                    print(f"agent {agent_id}: dropped unfinished server tools {orphans}", flush=True)
+                    content = [c for c in content if not (c.get('type') == 'server_tool_use' and c.get('id') not in done)]
+            messages.append({'role': 'assistant', 'content': content})
             if tool_calls:
                 results = [{'type': 'tool_result', 'tool_use_id': b.id,
                             'content': json.dumps(call_tool(agent, b.name, b.input, ctx), ensure_ascii=False)}
