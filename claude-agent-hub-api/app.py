@@ -49,7 +49,8 @@ OPTIONAL_TOOLS = {
     'code_execution': {'type': 'code_execution_20250825', 'name': 'code_execution'},
 }
 # Optional tools that run on this server (client tools), enabled per agent like OPTIONAL_TOOLS.
-SERVER_SIDE_TOOLS = {'fetch_image', 'remove_background'}
+# 'auction': runs live WhatsApp group auctions (Yotam). 'ask_agents': may hand a task to another agent.
+SERVER_SIDE_TOOLS = {'fetch_image', 'remove_background', 'auction', 'ask_agents'}
 MAX_VALUE = 30000
 MAX_FILE = 20 * 1024 * 1024
 IMAGE_TYPES = {'image/jpeg', 'image/png', 'image/gif', 'image/webp'}
@@ -106,6 +107,17 @@ def init_db():
             agent_id TEXT NOT NULL, conversation_id TEXT NOT NULL, container_id TEXT NOT NULL,
             updated_at TIMESTAMPTZ NOT NULL DEFAULT now(), PRIMARY KEY(agent_id, conversation_id)
         )''')
+        # Live group auctions. status: draft -> open -> closing -> closed (or cancelled).
+        conn.execute('''CREATE TABLE IF NOT EXISTS auctions (
+            id BIGSERIAL PRIMARY KEY, agent_id TEXT NOT NULL, group_id TEXT NOT NULL, group_name TEXT,
+            status TEXT NOT NULL DEFAULT 'draft', close_at TIMESTAMPTZ NOT NULL,
+            announcement TEXT NOT NULL, image_key TEXT, opening_price INT NOT NULL DEFAULT 1,
+            boss_chat TEXT, opened_at TIMESTAMPTZ,
+            current_bid INT, bidder TEXT, bidder_name TEXT, bid_message_id TEXT, bids INT NOT NULL DEFAULT 0,
+            last_cheer_bid INT NOT NULL DEFAULT 0, warnings JSONB NOT NULL DEFAULT '[]',
+            stage INT NOT NULL DEFAULT 0, stage_at TIMESTAMPTZ,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT now(), closed_at TIMESTAMPTZ
+        )''')
         conn.execute('''INSERT INTO agents (id,instructions) VALUES (%s,%s) ON CONFLICT(id) DO NOTHING''',
                      (SHARED, 'Shared knowledge namespace. Not a chat agent.'))
         for owner, key, mime in conn.execute('SELECT agent_id,key,mime FROM files').fetchall():
@@ -129,6 +141,7 @@ async def lifespan(app):
                 raise
             time.sleep(2)
     threading.Thread(target=scheduler_loop, daemon=True).start()
+    threading.Thread(target=auction_loop, daemon=True).start()
     yield
 
 
@@ -339,6 +352,36 @@ BG_TOOLS = [
      'input_schema': {'type': 'object', 'properties': {'key': {'type': 'string'}, 'save_as': {'type': 'string'}},
                       'required': ['key', 'save_as']}},
 ]
+AUCTION_TOOLS = [
+    {'name': 'whatsapp_groups',
+     'description': 'List the WhatsApp groups the agents number (Whapi) is a member of: id and name. Use it to find the auction group id.',
+     'input_schema': {'type': 'object', 'properties': {}}},
+    {'name': 'auction_prepare',
+     'description': 'Save a ready auction as a DRAFT. Nothing is sent to the group. The boss opens it by replying exactly "שלח"; '
+                    'from then on the server runs the whole auction by itself (announcement, bids, 30/15/5 minute warnings, '
+                    'the closing count and "זכה"). A new draft replaces an older draft. close_at is Israel time.',
+     'input_schema': {'type': 'object', 'properties': {
+         'group_id': {'type': 'string', 'description': 'Group id from whatsapp_groups (ends with @g.us)'},
+         'close_at': {'type': 'string', 'description': 'Closing time, "YYYY-MM-DD HH:MM" Israel time'},
+         'announcement': {'type': 'string', 'description': "The full auction ad exactly as Tirosh wrote it"},
+         'image_key': {'type': 'string', 'description': "Optional: file key of the auction graphic (e.g. Gershon's design)"}},
+         'required': ['group_id', 'close_at', 'announcement']}},
+    {'name': 'auction_status',
+     'description': 'Current state of the latest auction: status, closing time, highest bid and bidder, number of bids.',
+     'input_schema': {'type': 'object', 'properties': {}}},
+    {'name': 'auction_cancel',
+     'description': 'Cancel the draft or running auction. Only when the boss asks for it. Sends nothing to the group.',
+     'input_schema': {'type': 'object', 'properties': {}}},
+]
+ASK_TOOLS = [
+    {'name': 'ask_agent',
+     'description': 'Hand a task to another agent (e.g. "gefen" for wine info and images, "gershon" for graphics, '
+                    '"tirosh" for the auction ad) and get its answer. Files it produces are copied to your own files '
+                    '(keys in the result), so you can send_file them or use them in auction_prepare. Give it everything it '
+                    'needs in the message: it cannot ask you questions back.',
+     'input_schema': {'type': 'object', 'properties': {'agent': {'type': 'string'}, 'message': {'type': 'string'}},
+                      'required': ['agent', 'message']}},
+]
 BROWSER_HEADERS = {'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36'}
 
 
@@ -478,6 +521,10 @@ def upload_to_anthropic(conn, owner, key, mime, data, cached_id=None):
 def call_tool(agent, name, args, ctx=None):
     agent_id, shared_write = agent['id'], agent['shared_write']
     ctx = ctx if ctx is not None else {'outgoing': [], 'uploads': []}
+    if name in ('whatsapp_groups', 'auction_prepare', 'auction_status', 'auction_cancel'):
+        return auction_tool(agent, name, args, ctx) if 'auction' in (agent.get('tools') or []) else {'error': 'Tool not enabled'}
+    if name == 'ask_agent':
+        return ask_agent_tool(agent, args) if 'ask_agents' in (agent.get('tools') or []) else {'error': 'Tool not enabled'}
     if name in ('find_images', 'fetch_image', 'remove_background'):
         enabled = {'find_images': 'fetch_image', 'fetch_image': 'fetch_image', 'remove_background': 'remove_background'}[name]
         return web_tool(agent, name, args) if enabled in (agent.get('tools') or []) else {'error': 'Tool not enabled'}
@@ -573,7 +620,7 @@ def build_system(conn, agent, channel='api'):
             + '(e.g. flai-work/clients/kulam.md -> key "clients/kulam.md"). ' + perms + '\n'
             + 'Never claim a tool ran or a file was saved unless the tool result says so. Do not reveal credentials.\n'
             + 'Now: ' + datetime.now(TZ).strftime('%Y-%m-%d %H:%M (%A)') + ' Israel time.\n'
-            + ('Channel: WhatsApp with Yotam. Keep replies short and readable on a phone. No markdown tables or '
+            + ('Channel: WhatsApp with the boss. Keep replies short and readable on a phone. No markdown tables or '
                'headings; use *bold* sparingly.\n' if channel == 'whatsapp' else '')
             + ('Channel: scheduled run. Nobody is chatting with you live: do the whole task without asking questions, '
                'then end with a short summary of what you did and what is missing.\n'
@@ -581,6 +628,14 @@ def build_system(conn, agent, channel='api'):
                'as you add more, so a later failure never loses the work. Never leave it to the very end. If a step '
                'fails (an image, background removal, a site), note it in the file and carry on with the rest.\n'
                if channel == 'schedule' else '')
+            + ('Channel: another agent (Yotam, the auction agent) hands you this task on behalf of the boss. Nobody can '
+               'answer questions: do the task with what you were given, save your output as your instructions say, and '
+               'reply with the result itself (the full text, file keys) plus one line on anything missing.\n'
+               if channel == 'agent' else '')
+            + ('Live auctions: you have whatsapp_groups, auction_prepare, auction_status and auction_cancel. You never '
+               'send anything to the group yourself: auction_prepare only saves a draft; the boss opens it by replying '
+               'exactly "שלח", and then the server runs the auction on its own and reports to the boss.\n'
+               if 'auction' in agent['tools'] else '')
             + 'FILES: images, logos and PDFs are stored separately from knowledge (see list_files). '
             + 'To give the user an existing file, call send_file. '
             + (f"You have code execution (Python with Pillow, matplotlib, etc.; no internet in the sandbox). "
@@ -697,6 +752,8 @@ def run_agent(agent_id: str, conversation_id: str, message: str, channel: str = 
     tools = BASE_TOOLS + (FILE_TOOLS_CODE if has_code(agent) else []) + \
         (WEB_TOOLS if 'fetch_image' in agent['tools'] else []) + \
         (BG_TOOLS if 'remove_background' in agent['tools'] else []) + \
+        (AUCTION_TOOLS if 'auction' in agent['tools'] else []) + \
+        (ASK_TOOLS if 'ask_agents' in agent['tools'] and channel != 'agent' else []) + \
         [OPTIONAL_TOOLS[t] for t in agent['tools'] if t in OPTIONAL_TOOLS]
     messages = [{'role': role, 'content': content} for role, content in history]
     messages.append({'role': 'user', 'content': first})
@@ -985,6 +1042,13 @@ def handle_whatsapp(chat_id: str, text: str, media_msg: dict | None = None):
             attachments.append({'key': key, 'mime': mime, 'data': data})
         elif not message:
             return send_text(chat_id, 'כאן. מה צריך?')
+        if message.strip() in APPROVE_WORDS and not attachments:
+            # The boss approves a prepared auction. Done by the server, never by the model.
+            with db() as conn:
+                runs_auctions = 'auction' in (read_agent(conn, agent_id)['tools'] or [])
+            reply = open_auction(agent_id, chat_id) if runs_auctions else None
+            if reply:
+                return send_text(chat_id, reply)
         number = re.sub(r'\D', '', chat_id.split('@')[0])
         print(f'WA: -> {agent_id} via {"meta" if chat_id.startswith("meta:") else "whapi"}, '
               f'text {len(message)} chars, attachments {len(attachments)}', flush=True)
@@ -1010,8 +1074,17 @@ async def whapi_webhook(secret: str, request: Request, background: BackgroundTas
         raise HTTPException(404, 'Not Found')
     payload = await request.json()
     for m in payload.get('messages') or []:
-        if m.get('from_me') or str(m.get('chat_id', '')).endswith('@g.us'):
-            continue  # our own messages and groups are ignored
+        if m.get('from_me'):
+            continue  # our own messages
+        if str(m.get('chat_id', '')).endswith('@g.us'):
+            # Groups: only bids in a running auction count (any group member may bid); everything else is ignored.
+            if m.get('type') == 'text':
+                with db() as conn:
+                    fresh = conn.execute('INSERT INTO wa_seen(message_id) VALUES (%s) ON CONFLICT DO NOTHING RETURNING 1',
+                                         (str(m.get('id')),)).fetchone()
+                if fresh:
+                    background.add_task(handle_group_message, m)
+            continue
         sender = re.sub(r'\D', '', str(m.get('from', '')))
         if sender not in ALLOWED_NUMBERS:
             print(f'WhatsApp: ignored message from unapproved number ending {sender[-4:]}', flush=True)
@@ -1091,6 +1164,258 @@ async def meta_webhook(secret: str, request: Request, background: BackgroundTask
                 else:
                     background.add_task(send_text, chat_id, 'כרגע אני מבין טקסט, תמונות ומסמכים. הודעות קוליות יגיעו בשלב הבא.')
     return {'ok': True}
+
+
+# ---------------- Agent to agent (Yotam asks Gefen, Gershon, Tirosh) ----------------
+
+def ask_agent_tool(agent, args):
+    target = str(args.get('agent', '')).strip().lower()
+    message = str(args.get('message', '')).strip()
+    if not message:
+        return {'error': 'Missing message'}
+    with db() as conn:
+        rows = conn.execute('SELECT id,names FROM agents WHERE id<>%s', (SHARED,)).fetchall()
+    ids = {i: i for i, _ in rows} | {n.lower(): i for i, ns in rows for n in (ns or [])}
+    target_id = ids.get(target)
+    if not target_id or target_id == agent['id']:
+        return {'error': f'Unknown agent "{target}". Available: {sorted(i for i, _ in rows if i != agent["id"])}'}
+    print(f"agent {agent['id']}: asks {target_id}", flush=True)
+    try:
+        result = run_agent(target_id, f"agent:{agent['id']}", message, channel='agent')
+    except HTTPException as e:
+        return {'error': f'{target_id} failed: {e.detail}'}
+    # Copy its files to the caller, so send_file / auction_prepare can use them.
+    day, copied = datetime.now(TZ).strftime('%Y-%m-%d'), []
+    with db() as conn:
+        for f in result['files']:
+            key = f"Agents/{agent['id']}/from-{target_id}/{day}/{f['filename']}"
+            write_file(conn, agent['id'], key, f['mime'], f['data'])
+            copied.append(key)
+    return {'agent': target_id, 'reply': result['text'], 'files': copied}
+
+
+# ---------------- Live WhatsApp group auctions (Yotam) ----------------
+# Bids and timing are handled by code, not by the model: fast, exact, and no tokens per bid.
+# Flow: Yotam calls auction_prepare (draft) -> the boss replies "שלח" -> announcement goes to the group ->
+# every valid bid (multiple of 10, higher than the last) is recorded -> 30/15/5 minute warnings ->
+# at closing time "X₪ פעם ראשונה.." / שניה / שלישית, 10 seconds apart, restarting on a higher bid -> "זכה".
+
+WARNINGS = [(30, 'חצי שעה לסגירת המכרז'), (15, '15 דקות לסגירת המכרז'), (5, '5 דקות לסגירת המכרז')]
+COUNT = ['פעם ראשונה..', 'פעם שניה..', 'פעם שלישית..']
+COUNT_GAP = 10  # seconds between the closing calls
+CHEERS = ['הופה', 'יפהההה', 'אני מזהה נחישות']
+APPROVE_WORDS = {'שלח', 'שלח!', 'שלח.'}
+_cheer_rng = __import__('random').Random()
+
+
+def whapi_post_text(to: str, body: str, quoted: str | None = None) -> str | None:
+    """Send text, optionally as a reply to a message. Returns the sent message id, or None on failure."""
+    payload = {'to': to, 'body': body}
+    for attempt in ([dict(payload, quoted=quoted)] if quoted else []) + [payload]:
+        try:
+            r = httpx.post(f'{WHAPI_URL}/messages/text', timeout=20,
+                           headers={'Authorization': f'Bearer {WHAPI_TOKEN}'}, json=attempt)
+        except httpx.HTTPError as e:
+            print(f'auction: send failed: {type(e).__name__}', flush=True)
+            continue
+        if r.status_code < 300:
+            try:
+                return str((r.json().get('message') or {}).get('id') or 'sent')
+            except ValueError:
+                return 'sent'
+        print(f'auction: Whapi {r.status_code}: {r.text[:200]}', flush=True)
+    return None
+
+
+def parse_bid(text: str) -> int | None:
+    """A bid is a message that is only an amount: "80", "80₪", "80 ש"ח", "1,200". Anything else is chat."""
+    t = re.sub(r'(₪|ש["״\']?ח|שקלים|שקל|nis|ils)', '', (text or '').strip().lower())
+    t = re.sub(r'[\s,.]', '', t)
+    return int(t) if t.isdigit() and len(t) <= 7 else None
+
+
+def ils(n) -> str:
+    return f'{n:,}₪'
+
+
+def boss_notify(chat: str | None, text: str):
+    if chat:
+        try:
+            send_text(chat, text)
+        except Exception as e:
+            print(f'auction: could not notify the boss: {type(e).__name__}', flush=True)
+
+
+def latest_auction(conn, agent_id, statuses=('draft', 'open', 'closing')):
+    return conn.execute('''SELECT id,status,group_id,group_name,close_at,current_bid,bidder_name,bidder,bids,image_key
+        FROM auctions WHERE agent_id=%s AND status = ANY(%s) ORDER BY id DESC LIMIT 1''',
+        (agent_id, list(statuses))).fetchone()
+
+
+def whapi_groups() -> list[dict]:
+    r = httpx.get(f'{WHAPI_URL}/groups', params={'count': 100}, timeout=20,
+                  headers={'Authorization': f'Bearer {WHAPI_TOKEN}'})
+    r.raise_for_status()
+    return [{'id': g.get('id'), 'name': g.get('name') or g.get('subject') or ''} for g in (r.json().get('groups') or [])]
+
+
+def auction_tool(agent, name, args, ctx):
+    agent_id = agent['id']
+    if name == 'whatsapp_groups':
+        if not WHAPI_TOKEN:
+            return {'error': 'Whapi is not configured on the server'}
+        try:
+            return {'groups': whapi_groups()}
+        except (httpx.HTTPError, ValueError) as e:
+            return {'error': f'Could not list groups: {type(e).__name__}'}
+    with db() as conn:
+        if name == 'auction_status':
+            for statuses in (('draft', 'open', 'closing'), ('closed', 'cancelled')):
+                row = latest_auction(conn, agent_id, statuses)
+                if row:
+                    i, st, g, gname, close, bid, bname, bnum, n, img = row
+                    return {'id': i, 'status': st, 'group': gname or g, 'close_at': close.astimezone(TZ).strftime('%Y-%m-%d %H:%M'),
+                            'highest_bid': bid, 'bidder': bname or (bnum[-4:] if bnum else None), 'bids': n, 'image_key': img}
+            return {'status': 'none'}
+        if name == 'auction_cancel':
+            row = conn.execute('''UPDATE auctions SET status='cancelled', closed_at=now() WHERE agent_id=%s
+                AND status IN ('draft','open','closing') RETURNING id,status''', (agent_id,)).fetchall()
+            return {'cancelled': [r[0] for r in row]} if row else {'error': 'No draft or running auction'}
+        # auction_prepare
+        group_id = str(args.get('group_id', '')).strip()
+        if not group_id.endswith('@g.us'):
+            return {'error': 'group_id must be a group id from whatsapp_groups (ends with @g.us)'}
+        try:
+            close = datetime.strptime(str(args.get('close_at', '')).strip(), '%Y-%m-%d %H:%M').replace(tzinfo=TZ)
+        except ValueError:
+            return {'error': 'close_at must look like "2026-11-29 22:00" (Israel time)'}
+        if close <= datetime.now(TZ) + timedelta(minutes=1):
+            return {'error': 'close_at is not in the future'}
+        announcement = str(args.get('announcement', '')).strip()
+        if len(announcement) < 10:
+            return {'error': 'Missing announcement'}
+        image_key = normalize_key(args.get('image_key') or '') or None
+        if image_key and not conn.execute('SELECT 1 FROM files WHERE key=%s', (image_key,)).fetchone():
+            return {'error': f'Image not found: {image_key}'}
+        if conn.execute("SELECT 1 FROM auctions WHERE group_id=%s AND status IN ('open','closing')", (group_id,)).fetchone():
+            return {'error': 'An auction is already running in this group'}
+        group_name = None
+        try:
+            group_name = next((g['name'] for g in whapi_groups() if g['id'] == group_id), None)
+        except Exception:
+            pass
+        conn.execute("UPDATE auctions SET status='cancelled', closed_at=now() WHERE agent_id=%s AND status='draft'", (agent_id,))
+        aid = conn.execute('''INSERT INTO auctions(agent_id,group_id,group_name,close_at,announcement,image_key)
+            VALUES (%s,%s,%s,%s,%s,%s) RETURNING id''', (agent_id, group_id, group_name, close, announcement, image_key)).fetchone()[0]
+    return {'saved_draft': aid, 'group': group_name or group_id, 'close_at': close.strftime('%Y-%m-%d %H:%M'),
+            'image_key': image_key, 'note': 'Nothing was sent. Tell the boss to reply exactly "שלח" to open the auction.'}
+
+
+def open_auction(agent_id: str, boss_chat: str) -> str | None:
+    """The boss wrote "שלח": open the latest draft. Returns the reply for the boss, or None if there is no draft."""
+    with db() as conn:
+        row = conn.execute('''SELECT id,group_id,group_name,close_at,announcement,image_key FROM auctions
+            WHERE agent_id=%s AND status='draft' ORDER BY id DESC LIMIT 1 FOR UPDATE''', (agent_id,)).fetchone()
+        if not row:
+            return None
+        aid, group, gname, close, text, image_key = row
+        if close <= datetime.now(TZ) + timedelta(minutes=1):
+            return f'שעת הסגירה ({close.astimezone(TZ):%H:%M}) כבר עברה. תגיד לי שעה חדשה ואכין מחדש.'
+        img = conn.execute('SELECT key,mime,data FROM files WHERE key=%s ORDER BY (agent_id=%s) DESC LIMIT 1',
+                           (image_key, agent_id)).fetchone() if image_key else None
+        if img and not whapi_send_file(group, {'key': img[0], 'mime': img[1], 'filename': img[0].rsplit('/', 1)[-1],
+                                                'data': bytes(img[2])}):
+            return 'לא הצלחתי לשלוח את התמונה לקבוצה, אז לא פתחתי את המכרז. נסה "שלח" שוב.'
+        if not whapi_post_text(group, wa_text(text)):
+            return 'לא הצלחתי לשלוח את המודעה לקבוצה, אז לא פתחתי את המכרז. נסה "שלח" שוב.'
+        conn.execute('''UPDATE auctions SET status='open', opened_at=now(), boss_chat=%s, current_bid=NULL
+            WHERE id=%s''', (boss_chat, aid))
+    print(f'auction {aid}: opened in {group}', flush=True)
+    return (f'המכרז נפתח{" בקבוצה " + gname if gname else ""}. סגירה ב-{close.astimezone(TZ):%H:%M}. '
+            f'מכאן אני מנהל לבד: אזהרות, ספירה ו"זכה". אעדכן אותך בסוף, ועל כל הצעה לא תקפה.')
+
+
+def handle_group_message(m: dict):
+    """A message in a WhatsApp group (Whapi). Only matters if an auction is running there."""
+    group, text = str(m.get('chat_id', '')), ((m.get('text') or {}).get('body') or '')
+    amount = parse_bid(text)
+    if amount is None:
+        return
+    sender = re.sub(r'\D', '', str(m.get('from', '')))
+    name = str(m.get('from_name') or '')[:60]
+    with db() as conn:
+        row = conn.execute('''SELECT id,status,current_bid,opening_price,boss_chat,last_cheer_bid,bids FROM auctions
+            WHERE group_id=%s AND status IN ('open','closing') ORDER BY id DESC LIMIT 1 FOR UPDATE''', (group,)).fetchone()
+        if not row:
+            return
+        aid, status, current, opening, boss, last_cheer, nbids = row
+        floor = current if current is not None else opening
+        if amount % 10 != 0 or amount <= floor:
+            why = 'לא מתחלקת ב-10' if amount % 10 else f'לא גבוהה מ-{ils(floor)}'
+            boss_notify(boss, f'הצעה לא תקפה במכרז מ-{name or "משתתף"} ({sender[-4:]}): {ils(amount)}, {why}. '
+                              f'התעלמתי. ההצעה המובילה: {ils(current) if current else "אין עדיין"}.')
+            return
+        conn.execute('''UPDATE auctions SET current_bid=%s, bidder=%s, bidder_name=%s, bid_message_id=%s, bids=bids+1
+            WHERE id=%s''', (amount, sender, name, str(m.get('id') or ''), aid))
+        print(f'auction {aid}: bid {amount} from ...{sender[-4:]}', flush=True)
+        if status == 'closing':  # a higher bid during the count: start again from "פעם ראשונה"
+            conn.execute('UPDATE auctions SET stage=1, stage_at=now() WHERE id=%s', (aid,))
+            whapi_post_text(group, f'{ils(amount)} {COUNT[0]}')
+        elif current is not None and amount - current > 20 and nbids - last_cheer >= 2 and _cheer_rng.random() < 0.5:
+            # Now and then (not every time, never twice in a row) cheer a jump of more than 20₪.
+            conn.execute('UPDATE auctions SET last_cheer_bid=bids WHERE id=%s', (aid,))
+            whapi_post_text(group, _cheer_rng.choice(CHEERS))
+
+
+def auction_tick(now=None):
+    now = now or datetime.now(TZ)
+    with db() as conn:
+        rows = conn.execute('''SELECT id FROM auctions WHERE status IN ('open','closing')''').fetchall()
+    for (aid,) in rows:
+        with db() as conn:
+            row = conn.execute('''SELECT status,group_id,close_at,opened_at,current_bid,bidder,bidder_name,bid_message_id,
+                warnings,stage,stage_at,boss_chat,bids FROM auctions WHERE id=%s AND status IN ('open','closing')
+                FOR UPDATE SKIP LOCKED''', (aid,)).fetchone()
+            if not row:
+                continue
+            status, group, close, opened, bid, bidder, bname, bid_msg, warned, stage, stage_at, boss, nbids = row
+            if status == 'open':
+                warned = list(warned or [])
+                for minutes, text in WARNINGS:
+                    at = close - timedelta(minutes=minutes)
+                    # Only warnings that fall after the opening, and not ones already well past (e.g. after a restart).
+                    if minutes not in warned and opened <= at <= now < close and now - at < timedelta(minutes=3):
+                        whapi_post_text(group, text)
+                        warned.append(minutes)
+                    elif minutes not in warned and now - at >= timedelta(minutes=3):
+                        warned.append(minutes)
+                conn.execute('UPDATE auctions SET warnings=%s WHERE id=%s', (json.dumps(warned), aid))
+                if now >= close:
+                    if bid is None:
+                        conn.execute("UPDATE auctions SET status='closed', closed_at=now() WHERE id=%s", (aid,))
+                        boss_notify(boss, 'המכרז נסגר בלי אף הצעה. לא שלחתי כלום לקבוצה. מה לעשות?')
+                        continue
+                    conn.execute("UPDATE auctions SET status='closing', stage=1, stage_at=now() WHERE id=%s", (aid,))
+                    whapi_post_text(group, f'{ils(bid)} {COUNT[0]}')
+            elif status == 'closing' and stage_at and now >= stage_at + timedelta(seconds=COUNT_GAP):
+                if stage < len(COUNT):
+                    conn.execute('UPDATE auctions SET stage=%s, stage_at=now() WHERE id=%s', (stage + 1, aid))
+                    whapi_post_text(group, f'{ils(bid)} {COUNT[stage]}')
+                else:
+                    conn.execute("UPDATE auctions SET status='closed', closed_at=now() WHERE id=%s", (aid,))
+                    whapi_post_text(group, 'זכה', quoted=bid_msg or None)
+                    print(f'auction {aid}: won at {bid} by ...{(bidder or "")[-4:]}', flush=True)
+                    boss_notify(boss, f'המכרז נסגר: זכה {bname or "משתתף"} ({bidder}) ב-{ils(bid)}. '
+                                      f'סה"כ {nbids} הצעות תקפות.')
+
+
+def auction_loop():
+    while True:
+        try:
+            auction_tick()
+        except Exception as e:
+            print(f'auction loop error: {type(e).__name__}: {e}', flush=True)
+        time.sleep(1)
 
 
 # ---------------- Schedules (e.g. Gefen every morning at 08:30) ----------------

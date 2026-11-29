@@ -97,3 +97,12 @@ Railway variables:
 
 Callback URL at Meta: `https://<hub>/meta/<WEBHOOK_SECRET>`, subscribed to the `messages` field.
 Outside the 24-hour window after the person's last message, Meta accepts only approved templates, so a scheduled notice can fail there (logged as `Meta send failed`).
+
+## Live WhatsApp group auctions (Yotam)
+Enable with `"tools": ["auction", "ask_agents"]` on the agent.
+- `ask_agent` lets the agent hand a task to another agent (Gefen, Gershon, Tirosh) and get its reply; files it makes are copied to `Agents/<caller>/from-<agent>/<date>/`. Called agents run with channel `agent` and cannot ask further agents.
+- `whatsapp_groups` lists the Whapi number's groups. `auction_prepare` saves a **draft** (group, closing time, announcement, optional image). Nothing is sent.
+- The boss opens it by replying exactly `שלח` to that agent. This is done by the server, never by the model.
+- From then on code runs it (no tokens per bid): any group member may bid; a bid is a message that is only an amount ("80", "80₪", "80 ש"ח") — a multiple of 10 and higher than the last, one bid for the whole package. Invalid bids are ignored in the group and reported to the boss privately. Now and then (not twice in a row) a jump of more than 20₪ gets a short cheer.
+- 30/15/5 minute warnings, then at closing "X₪ פעם ראשונה.." / שניה / שלישית 10 seconds apart (a higher bid restarts from ראשונה), then "זכה" as a reply to the winning bid. The boss gets the winner and amount. No bids: nothing is sent to the group, the boss is told.
+- State lives in the `auctions` table and survives restarts; a 1-second loop drives the timing. Group messages need the Whapi webhook to deliver group events.

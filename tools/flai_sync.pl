@@ -33,6 +33,7 @@ my %AGENTS = (
     gershon => [['code_execution'], 1, ['גרשון'], 'claude-sonnet-5-5'],
     gefen   => [['web_search', 'fetch_image'], 1, ['גפן'], 'claude-haiku-5-5'],
     tirosh  => [[], 0, ['תירוש'], 'claude-haiku-5-5'],
+    yotam   => [['auction', 'ask_agents'], 0, ['יותם'], 'claude-haiku-5-5'],
 );
 # agent => [time (Israel), message, WhatsApp number to notify or '']
 my %SCHEDULES = (
