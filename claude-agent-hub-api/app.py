@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 from html.parser import HTMLParser
-from urllib.parse import urljoin, urlparse
+from urllib.parse import quote, urljoin, urlparse
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -474,9 +474,11 @@ def web_tool(agent, name, args):
         if not ok:
             return {'error': 'Not allowed: the image is not hosted on an allowed site and was not found on an allowed page_url.'}
         try:
-            r = httpx.get(img, timeout=30, follow_redirects=True, headers={**BROWSER_HEADERS, 'Referer': page or img})
+            # Headers must be ASCII: a Hebrew page URL as Referer crashed the whole WhatsApp handler.
+            referer = quote(page or img, safe=":/?#[]@!$&'()*+,;=%~")
+            r = httpx.get(img, timeout=30, follow_redirects=True, headers={**BROWSER_HEADERS, 'Referer': referer})
             r.raise_for_status()
-        except httpx.HTTPError as e:
+        except (httpx.HTTPError, UnicodeError) as e:
             return {'error': f'Download failed: {type(e).__name__}'}
         mime = (r.headers.get('content-type') or '').split(';')[0].strip()
         if not mime.startswith('image/') or not r.content or len(r.content) > 15 * 1024 * 1024:
