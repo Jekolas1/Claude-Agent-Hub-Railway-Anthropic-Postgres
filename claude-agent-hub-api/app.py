@@ -266,6 +266,28 @@ def write_file(conn, agent_id, key, mime, data: bytes):
         anthropic_file_id=NULL, updated_at=now()''', (agent_id, key, mime, data))
 
 
+def safe_name(name: str) -> str:
+    """File name without path or odd characters, short enough that the whole key fits in 200 characters."""
+    name = re.sub(r'[^\w.\-]+', '_', str(name).rsplit('/', 1)[-1]).strip('._') or 'file'
+    stem, dot, ext = name.rpartition('.')
+    return f'{stem[:80]}.{ext[:10]}' if dot and stem else name[:80]
+
+
+def unique_tag() -> str:
+    return datetime.now(TZ).strftime('%H%M%S') + '-' + secrets.token_hex(3)
+
+
+def free_key(conn, agent_id, key, data: bytes) -> str:
+    """The key itself, or a variant of it when a different file is already stored there. Never overwrites."""
+    row = conn.execute('SELECT data FROM files WHERE agent_id=%s AND key=%s', (agent_id, key)).fetchone()
+    if not row or bytes(row[0]) == bytes(data):
+        return key
+    folder, _, name = key.rpartition('/')
+    stem, dot, ext = name.rpartition('.')
+    name = f'{stem}-{unique_tag()}.{ext}' if dot and stem else f'{name}-{unique_tag()}'
+    return f'{folder}/{name}' if folder else name
+
+
 def read_file(conn, agent_id, key):
     """Own file first, then shared. Returns (owner, key, mime, data, anthropic_file_id) or None."""
     return conn.execute('''SELECT agent_id,key,mime,data,anthropic_file_id FROM files
@@ -327,6 +349,9 @@ BASE_TOOLS = [
     {'name': 'send_file',
      'description': 'Send a stored file (by key from list_files) to the user together with your reply. Use only for files the user should receive.',
      'input_schema': {'type': 'object', 'properties': {'key': {'type': 'string'}}, 'required': ['key']}},
+    {'name': 'copy_file',
+     'description': 'Store a copy of a stored file under another name, without sending it to anyone. Use it to keep a photo the boss sent under the wine name the boss gave, e.g. save_as "Agents/<your id>/outputs/2026-12-01/lahat-lavan-2024.jpg". Never overwrites: if another file already has that name, the result gives the key actually used.',
+     'input_schema': {'type': 'object', 'properties': {'key': {'type': 'string'}, 'save_as': {'type': 'string'}}, 'required': ['key', 'save_as']}},
 ]
 FILE_TOOLS_CODE = [
     {'name': 'use_files',
@@ -378,8 +403,16 @@ ASK_TOOLS = [
      'description': 'Hand a task to another agent (e.g. "gefen" for wine info and images, "gershon" for graphics, '
                     '"tirosh" for the auction ad) and get its answer. Files it produces are copied to your own files '
                     '(keys in the result), so you can send_file them or use them in auction_prepare. Give it everything it '
-                    'needs in the message: it cannot ask you questions back.',
-     'input_schema': {'type': 'object', 'properties': {'agent': {'type': 'string'}, 'message': {'type': 'string'}},
+                    'needs in the message: it cannot ask you questions back. The other agent CANNOT open files under your own '
+                    'Agents/ path, so pass every image it needs in "files" (for example a wine photo the boss sent you), '
+                    'with "name" set to the wine the boss said it is, in English with hyphens.',
+     'input_schema': {'type': 'object', 'properties': {
+         'agent': {'type': 'string'}, 'message': {'type': 'string'},
+         'files': {'type': 'array', 'maxItems': 10, 'description': 'Stored files to hand over together with the message',
+                   'items': {'type': 'object', 'properties': {
+                       'key': {'type': 'string', 'description': 'File key, as in list_files or "[Attached and stored as: ...]"'},
+                       'name': {'type': 'string', 'description': 'Optional wine name, e.g. "lahat-lavan-2024"'}},
+                       'required': ['key']}}},
                       'required': ['agent', 'message']}},
 ]
 BROWSER_HEADERS = {'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36'}
@@ -546,6 +579,21 @@ def call_tool(agent, name, args, ctx=None):
             return {'error': f'File not found: {key}'}
         ctx['outgoing'].append({'key': row[1], 'mime': row[2], 'filename': row[1].rsplit('/', 1)[-1], 'data': bytes(row[3])})
         return {'queued': True, 'key': key, 'note': 'Will be sent with your reply.'}
+    if name == 'copy_file':
+        key, save_as = normalize_key(args.get('key', '')), normalize_key(args.get('save_as', ''))
+        if not key or not save_as or save_as.endswith('/'):
+            return {'error': 'Missing key or save_as'}
+        private = save_as.startswith(f'Agents/{agent_id}/')
+        if not private and (not shared_write or save_as.startswith('Agents/')):
+            return {'error': f'No permission to write "{save_as}". Use a path under Agents/{agent_id}/.'}
+        owner = agent_id if private else SHARED
+        with db() as conn:
+            row = read_file(conn, agent_id, key)
+            if not row:
+                return {'error': f'File not found: {key}'}
+            save_as = free_key(conn, owner, save_as, row[3])
+            write_file(conn, owner, save_as, clean_mime(row[2], save_as), bytes(row[3]))
+        return {'saved': True, 'key': save_as, 'scope': 'private' if private else 'shared'}
     if name == 'use_files':
         done, missing = [], []
         with db() as conn:
@@ -632,7 +680,8 @@ def build_system(conn, agent, channel='api'):
                if channel == 'schedule' else '')
             + ('Channel: another agent (Yotam, the auction agent) hands you this task on behalf of the boss. Nobody can '
                'answer questions: do the task with what you were given, save your output as your instructions say, and '
-               'reply with the result itself (the full text, file keys) plus one line on anything missing.\n'
+               'reply with the result itself (the full text, file keys) plus one line on anything missing. A photo handed '
+               'over with a wine name is the photo of that wine: use it, do not question the vintage or the label.\n'
                if channel == 'agent' else '')
             + ('Live auctions: you have whatsapp_groups, auction_prepare, auction_status and auction_cancel. You never '
                'send anything to the group yourself: auction_prepare only saves a draft; the boss opens it by replying '
@@ -1029,17 +1078,17 @@ def handle_whatsapp(chat_id: str, text: str, media_msg: dict | None = None):
             if 'meta' in media_msg:
                 media = media_msg['meta']
                 data = meta_fetch_media(media)
-                default_name = f"{media_msg.get('type', 'file')}-{str(media.get('id'))[-8:]}"
             else:
                 data, media = fetch_media(media_msg)
-                default_name = f"{media_msg.get('type')}-{str(media_msg.get('id'))[-8:]}"
             if data is None:
                 return send_text(chat_id, 'לא הצלחתי להוריד את הקובץ. נסה לשלוח שוב.')
             mime = (media.get('mime_type') or '').split(';')[0] or 'application/octet-stream'
             ext = mimetypes.guess_extension(mime) or ''
-            name = re.sub(r'[^\w.\-]+', '_', media.get('filename') or f'{default_name}{ext}')
+            # Not from the message id: ids of one sender end with the same characters, so photos overwrote each other.
+            name = safe_name(media.get('filename') or f"{media_msg.get('type') or 'file'}-{unique_tag()}{ext}")
             key = f"Agents/{agent_id}/inbox/{datetime.now(TZ).strftime('%Y-%m-%d')}/{name}"
             with db() as conn:
+                key = free_key(conn, agent_id, key, data)
                 write_file(conn, agent_id, key, mime, data)
             attachments.append({'key': key, 'mime': mime, 'data': data})
         elif not message:
@@ -1170,6 +1219,42 @@ async def meta_webhook(secret: str, request: Request, background: BackgroundTask
 
 # ---------------- Agent to agent (Yotam asks Gefen, Gershon, Tirosh) ----------------
 
+MAX_HANDOVER = 20 * 1024 * 1024  # all files of one request together
+
+
+def hand_over_files(conn, agent, target_id, files, message):
+    """Copies the caller's files into the target agent's inbox. files: [{'key','name'?}] from ask_agent. Files under
+    the caller's own path that the message only mentions are added too. Returns (attachments, notes, missing)."""
+    wanted = {}
+    for f in (files if isinstance(files, list) else []):
+        f = f if isinstance(f, dict) else {'key': f}
+        key = normalize_key(f.get('key') or '')
+        if key:
+            wanted[key] = str(f.get('name') or '').strip()
+    explicit = set(wanted)
+    for key in re.findall(rf"Agents/{re.escape(agent['id'])}/[\w./\-]+", message):
+        wanted.setdefault(normalize_key(key.rstrip('./-')), '')
+    attachments, notes, missing = [], [], []
+    day = datetime.now(TZ).strftime('%Y-%m-%d')
+    for key, name in list(wanted.items())[:10]:
+        row = read_file(conn, agent['id'], key)
+        if not row:
+            if key in explicit:  # a path in the text may be a knowledge file or a folder, so only these are errors
+                missing.append(key)
+            continue
+        original, data = key.rsplit('/', 1)[-1], bytes(row[3])
+        if name:
+            ext = original.rpartition('.')[2] if '.' in original else ''
+            stem = re.sub(r'\.(jpe?g|png|webp|gif|pdf)$', '', name, flags=re.IGNORECASE)
+            original = re.sub(r'\s+', '-', stem) + (f'.{ext}' if ext else '')
+        new_key = free_key(conn, target_id, f'Agents/{target_id}/inbox/{day}/{safe_name(original)}', data)
+        mime = clean_mime(row[2], new_key)
+        write_file(conn, target_id, new_key, mime, data)
+        attachments.append({'key': new_key, 'mime': mime, 'data': data})
+        notes.append(f'{new_key} = {name or key}')
+    return attachments, notes, missing
+
+
 def ask_agent_tool(agent, args):
     target = str(args.get('agent', '')).strip().lower()
     message = str(args.get('message', '')).strip()
@@ -1181,9 +1266,17 @@ def ask_agent_tool(agent, args):
     target_id = ids.get(target)
     if not target_id or target_id == agent['id']:
         return {'error': f'Unknown agent "{target}". Available: {sorted(i for i, _ in rows if i != agent["id"])}'}
-    print(f"agent {agent['id']}: asks {target_id}", flush=True)
+    with db() as conn:
+        attachments, notes, missing = hand_over_files(conn, agent, target_id, args.get('files'), message)
+        if missing or sum(len(a['data']) for a in attachments) > MAX_HANDOVER:
+            conn.rollback()
+            return {'error': f'Files not found: {missing}. Check list_files for the exact keys.' if missing
+                    else 'The files are too large together (max 20MB). Send fewer files.'}
+    if notes:
+        message += '\n\n[Files handed over by ' + agent['id'] + ': ' + '; '.join(notes) + ']'
+    print(f"agent {agent['id']}: asks {target_id}, files {len(attachments)}", flush=True)
     try:
-        result = run_agent(target_id, f"agent:{agent['id']}", message, channel='agent')
+        result = run_agent(target_id, f"agent:{agent['id']}", message, channel='agent', attachments=attachments)
     except HTTPException as e:
         return {'error': f'{target_id} failed: {e.detail}'}
     # Copy its files to the caller, so send_file / auction_prepare can use them.
